@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use flate2::read::MultiGzDecoder;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use xz2::read::XzDecoder;
@@ -14,11 +14,18 @@ enum ImageFormat {
 }
 
 fn select_zip_entry<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<usize> {
+    archive
+        .validate_header_consistency()
+        .context("validating ZIP member headers")?;
     let mut files = Vec::new();
     for index in 0..archive.len() {
         let entry = archive.by_index(index).context("reading zip entry")?;
-        if !entry.is_dir() {
-            files.push((index, entry.name().to_string(), entry.size()));
+        if entry.is_file() {
+            let name = entry
+                .name()
+                .context("reading ZIP member name")?
+                .into_owned();
+            files.push((index, name, entry.size()));
         }
     }
 
@@ -36,7 +43,8 @@ fn select_zip_entry<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<
         .iter()
         .filter(|(_, name, size)| {
             let name = name.to_ascii_lowercase();
-            *size > 0 && (name.ends_with(".img") || name.ends_with(".iso") || name.ends_with(".raw"))
+            *size > 0
+                && (name.ends_with(".img") || name.ends_with(".iso") || name.ends_with(".raw"))
         })
         .collect();
     if image_entries.len() == 1 {
@@ -135,7 +143,8 @@ pub fn stage_image(
     mut should_cancel: impl FnMut() -> bool,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<StagedImage> {
-    let dest_path = crate::shared_temp_dir().join(format!("rustywriter-stage-{}.img", uuid::Uuid::new_v4()));
+    let dest_path =
+        crate::shared_temp_dir().join(format!("rustywriter-stage-{}.img", uuid::Uuid::new_v4()));
     stage_image_to(
         source_path,
         dest_path,
@@ -153,12 +162,20 @@ fn stage_image_to(
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<StagedImage> {
     let format = detect_format(source_path)?;
-    // Create the cleanup guard before opening or decoding anything.
-    // From this point onward, every return path removes a partial file.
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut dest = options
+        .open(&dest_path)
+        .context("creating private staging file")?;
+    // Own cleanup only after exclusive creation succeeds.
     let cleanup = TempFileCleanup {
         path: dest_path.clone(),
     };
-    let mut dest = File::create(&dest_path).context("creating staging file")?;
 
     // Decompressed size isn't knowable up front for streaming
     // gzip/xz, so total is only a hint - the caller shows an
@@ -206,7 +223,10 @@ fn stage_image_to(
     match format {
         ImageFormat::Raw => copy_all!(File::open(source_path)?, total_hint),
         ImageFormat::Gzip => copy_all!(MultiGzDecoder::new(File::open(source_path)?), total_hint),
-        ImageFormat::Xz => copy_all!(XzDecoder::new(File::open(source_path)?), total_hint),
+        ImageFormat::Xz => copy_all!(
+            XzDecoder::new_multi_decoder(File::open(source_path)?),
+            total_hint
+        ),
         ImageFormat::Zip => {
             let file = File::open(source_path)?;
             let mut archive = zip::ZipArchive::new(file).context("reading zip archive")?;
@@ -232,7 +252,8 @@ mod tests {
     fn zip_with_files(files: &[(&str, &[u8])]) -> zip::ZipArchive<Cursor<Vec<u8>>> {
         let cursor = Cursor::new(Vec::new());
         let mut writer = zip::ZipWriter::new(cursor);
-        let options = zip::write::FileOptions::default();
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
         for (name, contents) in files {
             writer.start_file(*name, options).unwrap();
             writer.write_all(contents).unwrap();
@@ -244,7 +265,10 @@ mod tests {
     fn selects_the_only_image_among_zip_documentation() {
         let mut archive = zip_with_files(&[("README.txt", b"help"), ("system.img", b"image")]);
         let selected = select_zip_entry(&mut archive).unwrap();
-        assert_eq!(archive.by_index(selected).unwrap().name(), "system.img");
+        assert_eq!(
+            archive.by_index(selected).unwrap().name().unwrap(),
+            "system.img"
+        );
     }
 
     #[test]
@@ -252,6 +276,42 @@ mod tests {
         let mut archive = zip_with_files(&[("first.img", b"one"), ("second.iso", b"two")]);
         let error = select_zip_entry(&mut archive).unwrap_err();
         assert!(error.to_string().contains("unambiguous"));
+    }
+
+    #[test]
+    fn a_link_entry_is_not_an_image_candidate() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .add_symlink(
+                "disk.img",
+                "synthetic-target",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        let mut archive = zip::ZipArchive::new(writer.finish().unwrap()).unwrap();
+        assert!(select_zip_entry(&mut archive)
+            .unwrap_err()
+            .to_string()
+            .contains("contains no files"));
+    }
+
+    #[test]
+    fn rejects_duplicate_archive_member_names() {
+        let archive = zip_with_files(&[("first.img", b"one"), ("other.img", b"two")]);
+        let mut bytes = archive.into_inner().into_inner();
+        // Give both members the same name in the local and directory headers.
+        let offsets: Vec<_> = bytes
+            .windows(9)
+            .enumerate()
+            .filter_map(|(offset, window)| (window == b"other.img").then_some(offset))
+            .collect();
+        assert_eq!(offsets.len(), 2);
+        for offset in offsets {
+            bytes[offset..offset + 9].copy_from_slice(b"first.img");
+        }
+        let mut duplicate = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let error = select_zip_entry(&mut duplicate).unwrap_err();
+        assert!(format!("{error:#}").contains("validating ZIP member headers"));
     }
 
     #[test]
@@ -271,13 +331,96 @@ mod tests {
         let result = stage_image_to(
             &source,
             destination,
-            StageLimits { target_bytes: 1024, temporary_bytes: 1024 },
+            StageLimits {
+                target_bytes: 1024,
+                temporary_bytes: 1024,
+            },
             || false,
             |_, _| {},
         );
         fs::remove_file(&source).unwrap();
         let staged = result.unwrap();
         assert_eq!(fs::read(&staged.path).unwrap(), b"firstsecond");
+    }
+
+    #[test]
+    fn stages_all_xz_members_with_private_permissions() {
+        let id = uuid::Uuid::new_v4();
+        let source = crate::shared_temp_dir().join(format!("rustywriter-test-{id}.xz"));
+        let destination = crate::shared_temp_dir().join(format!("rustywriter-test-{id}.img"));
+        let mut compressed = Vec::new();
+        for member in [b"first".as_slice(), b"second".as_slice()] {
+            let mut encoder = xz2::write::XzEncoder::new(&mut compressed, 1);
+            encoder.write_all(member).unwrap();
+            encoder.finish().unwrap();
+        }
+        fs::write(&source, compressed).unwrap();
+        let result = stage_image_to(
+            &source,
+            destination,
+            StageLimits {
+                target_bytes: 1024,
+                temporary_bytes: 1024,
+            },
+            || false,
+            |_, _| {},
+        );
+        fs::remove_file(source).unwrap();
+        let staged = result.unwrap();
+        assert_eq!(fs::read(&staged.path).unwrap(), b"firstsecond");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&staged.path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn staging_collision_does_not_change_or_remove_existing_file() {
+        let id = uuid::Uuid::new_v4();
+        let source = crate::shared_temp_dir().join(format!("rustywriter-test-{id}.img"));
+        let destination = crate::shared_temp_dir().join(format!("rustywriter-test-{id}-out.img"));
+        fs::write(&source, b"new image").unwrap();
+        fs::write(&destination, b"existing").unwrap();
+        let result = stage_image_to(
+            &source,
+            destination.clone(),
+            StageLimits {
+                target_bytes: 1024,
+                temporary_bytes: 1024,
+            },
+            || false,
+            |_, _| {},
+        );
+        fs::remove_file(source).unwrap();
+        assert!(result.is_err());
+        let contents = fs::read(&destination).unwrap();
+        fs::remove_file(destination).unwrap();
+        assert_eq!(contents, b"existing");
+    }
+
+    #[test]
+    fn stages_deflated_zip_image_with_other_documentation_present() {
+        let archive = zip_with_files(&[("README.txt", b"help"), ("disk.img", b"sample image")]);
+        let id = uuid::Uuid::new_v4();
+        let source = crate::shared_temp_dir().join(format!("rustywriter-test-{id}.zip"));
+        let destination = crate::shared_temp_dir().join(format!("rustywriter-test-{id}.img"));
+        fs::write(&source, archive.into_inner().into_inner()).unwrap();
+        let result = stage_image_to(
+            &source,
+            destination,
+            StageLimits {
+                target_bytes: 1024,
+                temporary_bytes: 1024,
+            },
+            || false,
+            |_, _| {},
+        );
+        fs::remove_file(source).unwrap();
+        assert_eq!(fs::read(&result.unwrap().path).unwrap(), b"sample image");
     }
 
     #[test]

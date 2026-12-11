@@ -274,3 +274,5 @@ in its error message.
 - GitHub Actions is configured to run the locked test suite and strict
   Clippy checks on both macOS 15 and Ubuntu 24.04 for pushes and pull
   requests.
+
+Staging preserves all members of concatenated XZ and gzip images. The app creates a private scratch image before transferring control to the privileged helper. Run `cargo test --locked --workspace` for the ordinary-file regression checks.
